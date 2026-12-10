@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PaperArk - 学术文献阅读</title>
+    <style>
+      /* Prevent FOUC */
+      html, body, #root { margin: 0; padding: 0; height: 100%; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // Capture unhandled errors for debugging white-screen crashes
+      window.onerror = function(msg, url, line, col, error) {
+        document.getElementById('root').innerHTML =
+          '<div style="padding:24px;font-family:monospace;color:#e00;background:#fff;height:100%">' +
+          '<h2>JavaScript Error</h2>' +
+          '<p><b>Message:</b> ' + (msg || 'unknown') + '</p>' +
+          '<p><b>Source:</b> ' + (url || 'unknown') + ':' + (line || '?') + ':' + (col || '?') + '</p>' +
+          '<p><b>Stack:</b> ' + (error && error.stack ? error.stack.replace(/\\n/g,'<br>') : '') + '</p>' +
+          '</div>';
+      };
+      window.addEventListener('unhandledrejection', function(e) {
+        document.getElementById('root').innerHTML =
+          '<div style="padding:24px;font-family:monospace;color:#e00;background:#fff;height:100%">' +
+          '<h2>Unhandled Promise Rejection</h2>' +
+          '<p><b>Reason:</b> ' + (e.reason || 'unknown') + '</p>' +
+          '</div>';
+      });
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

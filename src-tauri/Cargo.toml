@@ -1,0 +1,57 @@
+[package]
+name = "paperark"
+version = "1.0.0"
+description = "PaperArk - Local-first Academic Literature Reader"
+authors = ["PaperArk"]
+license = "MIT"
+repository = ""
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.2", features = [] }
+
+[dependencies]
+tauri = { version = "2.11.2", features = ["protocol-asset", "custom-protocol"] }
+tauri-plugin-log = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-shell = "2"
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+
+# Database
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# Async
+tokio = { version = "1", features = ["full"] }
+
+# HTTP client (for MinerU & DeepSeek APIs)
+reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+futures-util = "0.3"
+
+# Encryption for API keys
+aes-gcm = "0.10"
+base64 = "0.22"
+rand = "0.8"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+sha2 = "0.10"
+
+# Utilities
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+zip = "0.6"
+dirs = "5"
+hostname = "0.4"
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "s"
+codegen-units = 1
