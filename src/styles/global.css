@@ -830,7 +830,8 @@ body,
 }
 .category-tree-title { display: flex; align-items: baseline; justify-content: space-between; padding: 12px 13px 8px; font-size: 13px; font-weight: 650; }
 .category-tree-title small, .category-tree-footer { color: var(--text-muted); font-size: 11px; font-weight: 400; }
-.category-tree-search { margin: 0 10px 8px; padding: 7px 9px; border: 1px solid var(--border-color); border-radius: 7px; outline: none; background: var(--bg-secondary); color: var(--text-primary); }
+.category-tree-panel > .clearable-search { flex: 0 0 auto; margin: 0 10px 8px; }
+.category-tree-search { padding: 7px 9px; border: 1px solid var(--border-color); border-radius: 7px; outline: none; background: var(--bg-secondary); color: var(--text-primary); }
 .category-tree-search:focus { border-color: var(--accent); }
 .category-tree-scroll { min-height: 48px; overflow-y: auto; padding: 3px 5px 6px; }
 .category-tree-row { min-height: 34px; display: flex; align-items: center; border-radius: 6px; }
@@ -929,6 +930,7 @@ body,
 
 .search-input-icon {
   position: absolute;
+  z-index: 1;
   left: 10px;
   font-size: 12px;
   pointer-events: none;
@@ -3993,9 +3995,11 @@ body,
   white-space: nowrap;
 }
 
+.reader-search-popover > .clearable-search {
+  width: 190px;
+}
+
 .search-popover-input {
-  flex: 1;
-  max-width: 360px;
   height: 28px;
   padding: 0 10px;
   border: 1px solid var(--border-color);
@@ -4141,6 +4145,20 @@ body,
   font-size: 13px;
   color: var(--accent);
   white-space: nowrap;
+}
+
+.extraction-notice {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-color);
+  color: var(--text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 /* ── Extraction progress bar ── */
@@ -4372,13 +4390,42 @@ body,
   padding: 16px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   background: var(--bg-tertiary);
+  overflow-anchor: none;
 }
 
 .pdf-page {
   position: relative;
+  flex: none;
+  margin: 0 auto 12px;
+  overflow: hidden;
   background: white;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+.pdf-page > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-bbox-container {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+  pointer-events: none;
+}
+
+.pdf-bbox-el,
+.pdf-highlight-el {
+  position: absolute;
+}
+
+.pdf-highlight-el {
+  background: rgba(255, 180, 50, 0.35);
+  border: 1.5px solid rgba(255, 150, 30, 0.6);
 }
 
 .pdf-loading,
@@ -5502,7 +5549,7 @@ body,
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-light) 68%, transparent);
 }
 
-.vocab-search svg,
+.vocab-search > label svg,
 .vocab-toolbar-button svg,
 .vocab-speak-button svg {
   width: 16px;
@@ -8059,6 +8106,55 @@ body.resizing-note-panel {
 
 .import-zotero-search input::placeholder {
   color: var(--text-muted);
+}
+
+.clearable-search {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.clearable-search > input {
+  width: 100%;
+  min-width: 0;
+  padding-right: 30px;
+}
+
+.search-clear-button {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.search-clear-button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.search-clear-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.search-clear-button svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
 }
 
 .import-zotero-items {

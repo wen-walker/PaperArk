@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, memo, useCallback } from "react";
 import type { CSSProperties, Dispatch, SetStateAction } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -17,6 +17,7 @@ interface Props {
   textScale?: number;
   onTextScaleDown?: () => void;
   onTextScaleUp?: () => void;
+  onZoomText: (step: number) => void;
   sourceFont: string;
   translationFont: string;
   translationScale: number;
@@ -49,6 +50,14 @@ export interface TextReadingPosition {
   ratio: number;
   anchorSegmentId: number | null;
   anchorOffsetRatio: number;
+}
+
+interface TextZoomAnchor {
+  element: HTMLDivElement;
+  ratio: number;
+  segmentY: number;
+  caret: Range | null;
+  caretY: number;
 }
 
 export interface ReaderColors {
@@ -483,7 +492,7 @@ const MarkdownImage = memo(function MarkdownImage({
 
 export function SegmentPanel({
   paperId, extractionStatus, onSegmentClick, activeSegmentId,
-  textScale, onTextScaleDown, onTextScaleUp,
+  textScale, onTextScaleDown, onTextScaleUp, onZoomText,
   sourceFont, translationFont, translationScale, textLineHeight,
   onSourceFontChange, onTranslationFontChange, onTranslationScaleChange,
   onTextLineHeightChange, readerColors, onReaderColorsChange,
@@ -524,7 +533,7 @@ export function SegmentPanel({
   const selectionPopupRef = useRef<HTMLDivElement>(null);
   const editingPopupRef = useRef<HTMLDivElement>(null);
   const temporaryAnnotationIdRef = useRef(-1);
-  const lastWheelRef = useRef(0);
+  const lastWheelRef = useRef(-Infinity);
   const allDoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typographyRef = useRef<HTMLDivElement>(null);
   const [showTypography, setShowTypography] = useState(false);
@@ -537,6 +546,7 @@ export function SegmentPanel({
   const progressSettingsRef = useRef<HTMLDivElement>(null);
   const segmentRefs = useRef<Map<number, HTMLElement>>(new Map());
   const segmentAnchorRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const zoomAnchorRef = useRef<TextZoomAnchor | null>(null);
   const scrollFrameRef = useRef<number | null>(null);
   const restoredScrollPaperRef = useRef<number | null>(null);
   const restoringAnchorRef = useRef(false);
@@ -627,6 +637,77 @@ export function SegmentPanel({
       measureTextPosition();
     });
   }, [measureTextPosition]);
+
+  const rememberZoomAnchor = useCallback((point?: { x: number; y: number }) => {
+    const container = segmentListRef.current;
+    if (!container) return;
+    restoringAnchorRef.current = false;
+    const bounds = container.getBoundingClientRect();
+    const x = point?.x ?? bounds.left + container.clientWidth / 2;
+    const y = point?.y ?? bounds.top + container.clientHeight / 2;
+    let element: HTMLDivElement | undefined;
+    for (const segment of segments) {
+      const candidate = segmentAnchorRefs.current.get(segment.id);
+      if (!candidate) continue;
+      element = candidate;
+      if (candidate.getBoundingClientRect().bottom >= y) break;
+    }
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (y - rect.top) / Math.max(1, rect.height)));
+    const caret = document.caretRangeFromPoint?.(x, y);
+    const line = caret?.startContainer.nodeType === Node.TEXT_NODE && element.contains(caret.startContainer)
+      ? caret.getClientRects()[0]
+      : undefined;
+    zoomAnchorRef.current = {
+      element, ratio, segmentY: rect.top + rect.height * ratio - bounds.top,
+      caret: line && line.height > 0 ? caret : null,
+      caretY: (line?.top ?? y) - bounds.top,
+    };
+  }, [segments]);
+
+  const changeTypography = (update: () => void) => {
+    rememberZoomAnchor();
+    update();
+  };
+
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current;
+    zoomAnchorRef.current = null;
+    const container = segmentListRef.current;
+    if (!anchor || !container || !container.contains(anchor.element)) return;
+    // A caret stays on the same text as lines wrap. Non-text content uses its segment.
+    const caret = anchor.caret;
+    const line = caret?.startContainer.nodeType === Node.TEXT_NODE && anchor.element.contains(caret.startContainer)
+      ? caret.getClientRects()[0]
+      : undefined;
+    const rect = anchor.element.getBoundingClientRect();
+    const delta = line && line.height > 0
+      ? line.top - anchor.caretY
+      : rect.top + rect.height * anchor.ratio - anchor.segmentY;
+    container.scrollTop += delta - container.getBoundingClientRect().top;
+    scheduleTextPositionMeasure();
+  }, [paperId, textScale, translationScale, sourceFont, translationFont, textLineHeight, scheduleTextPositionMeasure]);
+
+  useEffect(() => {
+    const container = segmentListRef.current;
+    if (!container || loading || error || extractionStatus !== "done" || segments.length === 0) return;
+    const onWheel = (event: WheelEvent) => {
+      restoringAnchorRef.current = false;
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      const now = performance.now();
+      if (event.deltaY === 0 || now - lastWheelRef.current < 100) return;
+      const step = event.deltaY < 0 ? 1 : -1;
+      const limit = step > 0 ? 20 : 12;
+      if ((textScale ?? 14) === limit && translationScale === limit) return;
+      lastWheelRef.current = now;
+      rememberZoomAnchor({ x: event.clientX, y: event.clientY });
+      onZoomText(step);
+    };
+    container.addEventListener("wheel", onWheel, { passive: false });
+    return () => container.removeEventListener("wheel", onWheel);
+  }, [loading, error, extractionStatus, segments.length, onZoomText, rememberZoomAnchor, textScale, translationScale]);
 
   useEffect(() => {
     restoredScrollPaperRef.current = null;
@@ -1441,7 +1522,7 @@ export function SegmentPanel({
                     <strong>排版设置</strong>
                     <span>自动应用到所有论文</span>
                   </div>
-                  <button className="typography-reset" onClick={onResetTypography}>恢复默认</button>
+                  <button className="typography-reset" onClick={() => changeTypography(onResetTypography)}>恢复默认</button>
                 </div>
                 <div className="typography-tabs" role="tablist" aria-label="排版设置分类">
                   <button className={typographyTab === "type" ? "active" : ""} onClick={() => setTypographyTab("type")} role="tab" aria-selected={typographyTab === "type"}>字体排版</button>
@@ -1450,35 +1531,35 @@ export function SegmentPanel({
                 {typographyTab === "type" ? <div className="typography-tab-panel">
                 <label className="typography-field">
                   <span>原文字体</span>
-                  <select value={sourceFont} onChange={(event) => onSourceFontChange(event.target.value)}>
+                  <select value={sourceFont} onChange={(event) => changeTypography(() => onSourceFontChange(event.target.value))}>
                     {SOURCE_FONT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </select>
                 </label>
                 <label className="typography-field">
                   <span>译文字体</span>
-                  <select value={translationFont} onChange={(event) => onTranslationFontChange(event.target.value)}>
+                  <select value={translationFont} onChange={(event) => changeTypography(() => onTranslationFontChange(event.target.value))}>
                     {TRANSLATION_FONT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </select>
                 </label>
                 <div className="typography-field typography-size-field">
                   <span>原文字号</span>
                   <div className="typography-stepper">
-                    <button onClick={onTextScaleDown} disabled={(textScale ?? 14) <= 12}>−</button>
+                    <button onClick={() => onTextScaleDown && changeTypography(onTextScaleDown)} disabled={(textScale ?? 14) <= 12}>−</button>
                     <output>{textScale ?? 14}px</output>
-                    <button onClick={onTextScaleUp} disabled={(textScale ?? 14) >= 20}>＋</button>
+                    <button onClick={() => onTextScaleUp && changeTypography(onTextScaleUp)} disabled={(textScale ?? 14) >= 20}>＋</button>
                   </div>
                 </div>
                 <div className="typography-field typography-size-field">
                   <span>译文字号</span>
                   <div className="typography-stepper">
-                    <button onClick={() => onTranslationScaleChange(Math.max(12, translationScale - 1))} disabled={translationScale <= 12}>−</button>
+                    <button onClick={() => changeTypography(() => onTranslationScaleChange(translationScale - 1))} disabled={translationScale <= 12}>−</button>
                     <output>{translationScale}px</output>
-                    <button onClick={() => onTranslationScaleChange(Math.min(20, translationScale + 1))} disabled={translationScale >= 20}>＋</button>
+                    <button onClick={() => changeTypography(() => onTranslationScaleChange(translationScale + 1))} disabled={translationScale >= 20}>＋</button>
                   </div>
                 </div>
                 <label className="typography-field">
                   <span>行距</span>
-                  <select value={textLineHeight} onChange={(event) => onTextLineHeightChange(Number(event.target.value))}>
+                  <select value={textLineHeight} onChange={(event) => changeTypography(() => onTextLineHeightChange(Number(event.target.value)))}>
                     <option value={1.5}>紧凑 · 1.5</option>
                     <option value={1.75}>舒适 · 1.75</option>
                     <option value={2}>宽松 · 2.0</option>
@@ -1542,21 +1623,6 @@ export function SegmentPanel({
         onScroll={scheduleTextPositionMeasure}
         onPointerDown={() => { restoringAnchorRef.current = false; }}
         onKeyDown={() => { restoringAnchorRef.current = false; }}
-        onWheel={(e) => {
-          restoringAnchorRef.current = false;
-          if (!e.ctrlKey) return;
-          e.preventDefault();
-          // Throttle: max one step per 100ms
-          if (Date.now() - lastWheelRef.current < 100) return;
-          lastWheelRef.current = Date.now();
-          if (e.deltaY < 0) {
-            onTextScaleUp?.();
-            onTranslationScaleChange(Math.min(20, translationScale + 1));
-          } else {
-            onTextScaleDown?.();
-            onTranslationScaleChange(Math.max(12, translationScale - 1));
-          }
-        }}
       >
         <div className="markdown-content" ref={markdownContentRef}>
           <div className="markdown-rendered" style={{ fontSize: (textScale ?? 14) + "px", fontFamily: sourceFont, lineHeight: textLineHeight }}>{items}</div>

@@ -43,20 +43,20 @@ fn row_to_segment(row: &rusqlite::Row) -> rusqlite::Result<PaperSegment> {
     })
 }
 
-/// Batch insert segments for a paper. Runs in a transaction.
+/// Insert a batch using the caller's transaction.
 pub fn insert_segments(
     conn: &Connection,
     paper_id: i64,
     segments: &[NewSegment],
 ) -> Result<usize, String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut count = 0;
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO paper_segments (paper_id, page_no, block_no, type, level, text,
+                                     bbox_x0, bbox_y0, bbox_x1, bbox_y1, page_width, page_height, content)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+    ).map_err(|e| e.to_string())?;
     for seg in segments {
-        tx.execute(
-            "INSERT INTO paper_segments (paper_id, page_no, block_no, type, level, text,
-                                         bbox_x0, bbox_y0, bbox_x1, bbox_y1, page_width, page_height, content)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
+        statement
+            .execute(params![
                 paper_id,
                 seg.page_no,
                 seg.block_no,
@@ -70,13 +70,10 @@ pub fn insert_segments(
                 seg.page_width,
                 seg.page_height,
                 seg.content,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        count += 1;
+            ])
+            .map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(count)
+    Ok(segments.len())
 }
 
 pub fn delete_segments(conn: &Connection, paper_id: i64) -> Result<(), String> {
@@ -124,7 +121,6 @@ pub fn get_segment(conn: &Connection, id: i64) -> Result<PaperSegment, String> {
 /// Helper struct for insertion.
 #[derive(Debug, Clone)]
 pub struct NewSegment {
-    pub paper_id: i64,
     pub page_no: i32,
     pub block_no: i32,
     pub seg_type: String,

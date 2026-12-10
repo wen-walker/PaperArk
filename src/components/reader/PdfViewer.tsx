@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback, useState, forwardRef, useImperativeHandle } from "react";
+import { useRef, useEffect, useLayoutEffect, useCallback, useState, forwardRef, useImperativeHandle } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import type { PaperSegment } from "../../types";
 import * as db from "../../services/db";
@@ -34,6 +34,138 @@ interface Props {
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3.0;
 const SCALE_STEP = 0.25;
+const MAX_PAGE_PIXELS = 12_000_000;
+const MAX_CANVAS_EDGE = 8192;
+const PAGE_CACHE_BUDGET_PIXELS = 24_000_000;
+
+interface PdfPageView {
+  element: HTMLDivElement;
+  overlay: HTMLDivElement;
+  canvas?: HTMLCanvasElement;
+  rasterKey?: string;
+  width: number;
+  height: number;
+}
+
+interface PdfZoomAnchor {
+  page: number;
+  x: number;
+  y: number;
+  clientX: number;
+  clientY: number;
+}
+
+function positionRatio(position: number, size: number) {
+  return Math.min(1, Math.max(0, position / Math.max(1, size)));
+}
+
+function clampScale(scale: number) {
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
+}
+
+function pagePixels(size: number, dpr: number) {
+  return Math.max(1, Math.round(size * dpr));
+}
+
+function rasterSize(width: number, height: number, dpr: number) {
+  // Sample glyph edges more densely on standard-density displays.
+  const samples = dpr < 2 ? 2 : 1;
+  const pixelWidth = pagePixels(width, dpr) * samples;
+  const pixelHeight = pagePixels(height, dpr) * samples;
+  const limit = Math.min(
+    1,
+    MAX_CANVAS_EDGE / Math.max(pixelWidth, pixelHeight),
+    Math.sqrt(MAX_PAGE_PIXELS / (pixelWidth * pixelHeight)),
+  );
+  return {
+    width: Math.max(1, Math.floor(pixelWidth * limit)),
+    height: Math.max(1, Math.floor(pixelHeight * limit)),
+  };
+}
+
+function releaseCanvas(canvas: HTMLCanvasElement) {
+  canvas.remove();
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function getRenderOrder(container: HTMLElement, pages: Map<number, PdfPageView>) {
+  const top = container.getBoundingClientRect().top;
+  const bottom = top + container.clientHeight;
+  const visible: { page: number; distance: number }[] = [];
+  for (const [page, { element }] of pages) {
+    const rect = element.getBoundingClientRect();
+    if (rect.top >= bottom) break;
+    if (rect.bottom <= top) continue;
+    visible.push({ page, distance: Math.abs((rect.top + rect.bottom - top - bottom) / 2) });
+  }
+  const first = visible[0]?.page ?? getZoomAnchor(container, pages)?.page ?? 1;
+  const last = visible.at(-1)?.page ?? first;
+  const order = visible.length > 0
+    ? visible.sort((a, b) => a.distance - b.distance).map(({ page }) => page)
+    : [first];
+  if (pages.has(first - 1)) order.push(first - 1);
+  if (pages.has(last + 1)) order.push(last + 1);
+  return order;
+}
+
+function trimPageCanvases(pages: Map<number, PdfPageView>, nearby: number[]) {
+  let pixels = 0;
+  const candidates: { page: number; view: PdfPageView; canvas: HTMLCanvasElement }[] = [];
+  for (const [page, view] of pages) {
+    const { canvas } = view;
+    if (!canvas) continue;
+    pixels += canvas.width * canvas.height;
+    if (!nearby.includes(page)) candidates.push({ page, view, canvas });
+  }
+  if (pixels <= PAGE_CACHE_BUDGET_PIXELS) return;
+  const center = nearby[0];
+  candidates.sort((a, b) => Math.abs(b.page - center) - Math.abs(a.page - center));
+  for (const { view, canvas } of candidates) {
+    if (pixels <= PAGE_CACHE_BUDGET_PIXELS) break;
+    pixels -= canvas.width * canvas.height;
+    releaseCanvas(canvas);
+    view.canvas = undefined;
+    view.rasterKey = undefined;
+  }
+}
+
+function getZoomAnchor(
+  container: HTMLElement,
+  pages: Map<number, PdfPageView>,
+  point?: { x: number; y: number },
+): PdfZoomAnchor | null {
+  const bounds = container.getBoundingClientRect();
+  const clientX = point?.x ?? bounds.left + container.clientWidth / 2;
+  const clientY = point?.y ?? bounds.top + container.clientHeight / 2;
+  let nearest = Infinity;
+  let anchor: PdfZoomAnchor | null = null;
+  for (const [page, { element }] of pages) {
+    const rect = element.getBoundingClientRect();
+    const distance = Math.max(rect.top - clientY, clientY - rect.bottom, 0);
+    if (distance < nearest) {
+      nearest = distance;
+      const x = positionRatio(clientX - rect.left, rect.width);
+      const y = positionRatio(clientY - rect.top, rect.height);
+      anchor = { page, x, y, clientX: rect.left + x * rect.width, clientY: rect.top + y * rect.height };
+    }
+    if (nearest === 0) break;
+  }
+  return anchor;
+}
+
+function drawHighlight(pages: Map<number, PdfPageView>, segment: PaperSegment) {
+  for (const { overlay } of pages.values()) overlay.querySelector(".pdf-highlight-el")?.remove();
+  const overlay = pages.get(segment.page_no)?.overlay;
+  if (!overlay) return;
+  const highlight = document.createElement("div");
+  highlight.className = "pdf-highlight-el";
+  highlight.style.left = `${segment.bbox_x0}px`;
+  highlight.style.top = `${segment.bbox_y0}px`;
+  highlight.style.width = `${segment.bbox_x1 - segment.bbox_x0}px`;
+  highlight.style.height = `${segment.bbox_y1 - segment.bbox_y0}px`;
+  overlay.appendChild(highlight);
+}
 
 const BBOX_COLORS: Record<string, { fill: string; stroke: string; label: string }> = {
   title:    { fill: "rgba(59,130,246,0.08)", stroke: "rgba(59,130,246,0.30)", label: "标题" },
@@ -52,9 +184,8 @@ function base64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
-/** Get the current device pixel ratio. */
 function getDpr(): number {
-  return Math.max(window.devicePixelRatio || 1, 1);
+  return window.devicePixelRatio || 1;
 }
 
 function isRenderingCancelled(error: unknown): boolean {
@@ -66,43 +197,34 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(
     const containerRef = useRef<HTMLDivElement>(null);
     const [scale, setScale] = useState(1.2);
     const [currentPage, setCurrentPage] = useState(1);
-    const [totalPages, setTotalPages] = useState(0);
+    const [documentPages, setDocumentPages] = useState<pdfjsLib.PDFPageProxy[]>([]);
+    const totalPages = documentPages.length;
     const [pageInput, setPageInput] = useState("1");
     const [editingPage, setEditingPage] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [dpr, setDpr] = useState(getDpr);
 
-    const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
-    const loadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
-    const renderTasksRef = useRef<Set<pdfjsLib.RenderTask>>(new Set());
-    const pageCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
-    const highlightCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
-    const bboxContainersRef = useRef<Map<number, HTMLDivElement>>(new Map());
-    const pageRefsRef = useRef<Map<number, HTMLDivElement>>(new Map());
-    const observerRef = useRef<IntersectionObserver | null>(null);
-    const visiblePageRatiosRef = useRef<Map<number, number>>(new Map());
-    const dprRef = useRef(dpr);
-    dprRef.current = dpr;
+    const pageViewsRef = useRef(new Map<number, PdfPageView>());
+    const zoomAnchorRef = useRef<PdfZoomAnchor | null>(null);
+    const visiblePageRatiosRef = useRef(new Map<number, number>());
     const scaleRef = useRef(scale);
     scaleRef.current = scale;
     const [showBboxes, setShowBboxes] = useState(true);
-    const showBboxesRef = useRef(showBboxes);
-    showBboxesRef.current = showBboxes;
     const segmentsRef = useRef(segments);
     segmentsRef.current = segments;
-    const [pagesReady, setPagesReady] = useState(0);
-    const renderGenRef = useRef(0);
-    const lastWheelRef = useRef(0);
+    const lastWheelRef = useRef(-Infinity);
     const initialRestoreDoneRef = useRef(false);
 
     const applyInitialPosition = useCallback(() => {
       if (initialRestoreDoneRef.current || !initialPage || !containerRef.current) return false;
-      if (typeof initialScale === "number" && Math.abs(scale - initialScale) > 0.001) return false;
-      const target = pageRefsRef.current.get(initialPage);
+      if (typeof initialScale === "number" && Math.abs(scale - clampScale(initialScale)) > 0.001) return false;
+      const target = pageViewsRef.current.get(initialPage)?.element;
       if (!target) return false;
       const offsetRatio = Math.min(1, Math.max(0, initialPageOffsetRatio));
-      containerRef.current.scrollTop = target.offsetTop + offsetRatio * target.offsetHeight;
+      const container = containerRef.current;
+      const rect = target.getBoundingClientRect();
+      container.scrollTop += rect.top + offsetRatio * rect.height - container.getBoundingClientRect().top;
       setCurrentPage(initialPage);
       initialRestoreDoneRef.current = true;
       return true;
@@ -114,7 +236,7 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(
 
     useEffect(() => {
       if (typeof initialScale === "number") {
-        setScale(Math.min(MAX_SCALE, Math.max(MIN_SCALE, initialScale)));
+        setScale(clampScale(initialScale));
       }
     }, [initialScale, paperId]);
 
@@ -148,297 +270,236 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(
       };
     }, []);
 
-    // Load PDF document via backend command (bypasses fs scope)
+    // Load page geometry once. New rasterizations reuse these page elements.
     useEffect(() => {
-      if (!paperId) return;
       let cancelled = false;
-      const renderTasks = renderTasksRef.current;
-      const pageCanvases = pageCanvasesRef.current;
-      const highlightCanvases = highlightCanvasesRef.current;
-      const bboxContainers = bboxContainersRef.current;
-      const pageRefs = pageRefsRef.current;
+      let task: pdfjsLib.PDFDocumentLoadingTask | undefined;
       setLoading(true);
       setError("");
+      setDocumentPages([]);
 
       const loadPdf = async () => {
         try {
           const base64Data = await db.readPaperFile(paperId);
           if (cancelled) return;
-          const bytes = base64ToUint8Array(base64Data);
-          const loadingTask = pdfjsLib.getDocument({ data: bytes });
-          loadingTaskRef.current = loadingTask;
-          const pdf = await loadingTask.promise;
-          if (cancelled) {
-            await loadingTask.destroy().catch(() => {});
-            return;
-          }
-          pdfDocRef.current = pdf;
-          setTotalPages(pdf.numPages);
+          task = pdfjsLib.getDocument({ data: base64ToUint8Array(base64Data) });
+          const pdf = await task.promise;
+          if (cancelled) return;
+          const pages = await Promise.all(Array.from({ length: pdf.numPages }, (_, index) => pdf.getPage(index + 1)));
+          if (cancelled) return;
+          setDocumentPages(pages);
           setCurrentPage(1);
           setLoading(false);
-        } catch (e) {
-          if (cancelled || isRenderingCancelled(e)) return;
-          setError(`无法加载 PDF: ${e}`);
+        } catch (reason) {
+          if (cancelled || isRenderingCancelled(reason)) return;
+          setError(`无法加载 PDF: ${reason}`);
           setLoading(false);
         }
       };
 
       void loadPdf();
-
       return () => {
         cancelled = true;
-        renderGenRef.current += 1;
-        renderTasks.forEach((task) => task.cancel());
-        renderTasks.clear();
-        void loadingTaskRef.current?.destroy().catch(() => {});
-        loadingTaskRef.current = null;
-        pdfDocRef.current = null;
-        pageCanvases.clear();
-        highlightCanvases.clear();
-        bboxContainers.clear();
-        pageRefs.clear();
+        void task?.destroy().catch(() => {});
       };
     }, [paperId]);
 
-    // Jump to initial page without full re-render when PDF already loaded
-    useEffect(() => {
-      if (applyInitialPosition()) return;
-      // PDF already rendered — just sync scroll
-    }, [applyInitialPosition, pagesReady]);
-
-    // Render all pages (re-renders on scale or DPR change)
-    useEffect(() => {
-      if (!pdfDocRef.current || loading) return;
-
-      const token = ++renderGenRef.current;
-      const renderTasks = renderTasksRef.current;
-
-      const renderAllPages = async () => {
-        const pdf = pdfDocRef.current!;
-        const container = containerRef.current;
-        if (!container) return 0;
-
-        // Save scroll ratio so zoom keeps the same content area in view
-        const prevScrollRatio =
-          container.scrollHeight > container.clientHeight
-            ? container.scrollTop / (container.scrollHeight - container.clientHeight)
-            : 0;
-
-        container.innerHTML = "";
-        pageCanvasesRef.current.clear();
-        highlightCanvasesRef.current.clear();
-        bboxContainersRef.current.clear();
-        pageRefsRef.current.clear();
-
-        for (let i = 1; i <= pdf.numPages; i++) {
-          if (renderGenRef.current !== token) return 0; // aborted by newer render
-
-          const page = await pdf.getPage(i);
-          if (renderGenRef.current !== token) return 0; // aborted during fetch
-          const baseViewport = page.getViewport({ scale });
-
-          const w = Math.round(baseViewport.width);
-          const h = Math.round(baseViewport.height);
-          const bw = Math.round(w * dpr);
-          const bh = Math.round(h * dpr);
-
-          const pageDiv = document.createElement("div");
-          pageDiv.className = "pdf-page";
-          pageDiv.style.cssText = `
-            position: relative;
-            margin: 0 auto 12px;
-            width: ${w}px;
-            height: ${h}px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.12);
-          `;
-          pageDiv.dataset.page = String(i);
-
-          // Click handler for reverse segment linking (PDF area → segment)
-          pageDiv.addEventListener("click", (e: MouseEvent) => {
-            if (!segmentsRef.current || segmentsRef.current.length === 0) return;
-            if (!onSegmentClick) return;
-
-            const rect = pageDiv.getBoundingClientRect();
-            const cssX = e.clientX - rect.left;
-            const cssY = e.clientY - rect.top;
-            const currentScale = scaleRef.current;
-
-            // Convert CSS pixel coordinates back to PDF point space
-            const pdfX = cssX / currentScale;
-            const pdfY = cssY / currentScale;
-
-            // Find segments on this page whose bbox contains the click point
-            const pageSegments = (segmentsRef.current ?? []).filter((s) => s.page_no === i);
-
-            // Pick the smallest-area segment containing the point (most specific)
-            let bestMatch: PaperSegment | null = null;
-            let bestArea = Infinity;
-
-            for (const seg of pageSegments) {
-              const sx0 = seg.bbox_x0;
-              const sy0 = seg.bbox_y0;
-              const sx1 = seg.bbox_x1;
-              const sy1 = seg.bbox_y1;
-
-              if (
-                pdfX >= sx0 &&
-                pdfX <= sx1 &&
-                pdfY >= sy0 &&
-                pdfY <= sy1
-              ) {
-                const area = (sx1 - sx0) * (sy1 - sy0);
-                if (area < bestArea) {
-                  bestArea = area;
-                  bestMatch = seg;
-                }
-              }
+    useLayoutEffect(() => {
+      const container = containerRef.current;
+      if (!container || loading || error || documentPages.length === 0) return;
+      const pages = new Map<number, PdfPageView>();
+      const fragment = document.createDocumentFragment();
+      for (const page of documentPages) {
+        const { width, height } = page.getViewport({ scale: 1 });
+        const element = document.createElement("div");
+        const overlay = document.createElement("div");
+        element.className = "pdf-page";
+        element.dataset.page = String(page.pageNumber);
+        overlay.className = "pdf-bbox-container";
+        overlay.style.width = `${width}px`;
+        overlay.style.height = `${height}px`;
+        element.appendChild(overlay);
+        element.addEventListener("click", (event) => {
+          if (!onSegmentClick) return;
+          const bounds = element.getBoundingClientRect();
+          const x = (event.clientX - bounds.left) * width / bounds.width;
+          const y = (event.clientY - bounds.top) * height / bounds.height;
+          let match: PaperSegment | undefined;
+          let bestArea = Infinity;
+          for (const segment of segmentsRef.current ?? []) {
+            if (segment.page_no !== page.pageNumber) continue;
+            if (x < segment.bbox_x0 || x > segment.bbox_x1 || y < segment.bbox_y0 || y > segment.bbox_y1) continue;
+            const area = (segment.bbox_x1 - segment.bbox_x0) * (segment.bbox_y1 - segment.bbox_y0);
+            if (area < bestArea) {
+              bestArea = area;
+              match = segment;
             }
-
-            if (bestMatch) {
-              // Draw yellow highlight on the clicked area
-              bboxContainersRef.current.forEach((container) => {
-                container.querySelectorAll(".pdf-highlight-el").forEach((el) => el.remove());
-              });
-              const container = bboxContainersRef.current.get(i);
-              if (container) {
-                const s = scaleRef.current;
-                const hl = document.createElement("div");
-                hl.className = "pdf-highlight-el";
-                hl.style.cssText = [
-                  "position: absolute",
-                  `left: ${bestMatch.bbox_x0 * s}px`,
-                  `top: ${bestMatch.bbox_y0 * s}px`,
-                  `width: ${(bestMatch.bbox_x1 - bestMatch.bbox_x0) * s}px`,
-                  `height: ${(bestMatch.bbox_y1 - bestMatch.bbox_y0) * s}px`,
-                  "background: rgba(255, 180, 50, 0.35)",
-                  "border: 1.5px solid rgba(255, 150, 30, 0.6)",
-                  "pointer-events: none",
-                ].join("; ");
-                container.appendChild(hl);
-              }
-              onSegmentClick(bestMatch);
-            }
-          });
-
-          // Main PDF canvas — buffer at device-pixel resolution, CSS at logical size
-          const canvas = document.createElement("canvas");
-          canvas.width = bw;
-          canvas.height = bh;
-          canvas.style.width = `${w}px`;
-          canvas.style.height = `${h}px`;
-          canvas.style.display = "block";
-
-          // Highlight overlay — sits on top of bbox overlay
-          const hCanvas = document.createElement("canvas");
-          hCanvas.width = bw;
-          hCanvas.height = bh;
-          hCanvas.style.cssText = `position: absolute; top: 0; left: 0; width: ${w}px; height: ${h}px; pointer-events: none;`;
-
-          // Bbox overlay container (div-based, sits above PDF canvas)
-          const bboxContainer = document.createElement("div");
-          bboxContainer.className = "pdf-bbox-container";
-          bboxContainer.style.cssText = `position: absolute; top: 0; left: 0; width: ${w}px; height: ${h}px; pointer-events: none;`;
-
-          pageDiv.appendChild(canvas);
-          pageDiv.appendChild(bboxContainer);
-          pageDiv.appendChild(hCanvas);
-          container.appendChild(pageDiv);
-
-          pageCanvasesRef.current.set(i, canvas);
-          highlightCanvasesRef.current.set(i, hCanvas);
-          bboxContainersRef.current.set(i, bboxContainer);
-          pageRefsRef.current.set(i, pageDiv);
-
-          // Render at device-pixel density with opaque canvas (enables subpixel AA)
-          const ctx = canvas.getContext("2d", { alpha: false })!;
-          const renderTask = page.render({
-            canvasContext: ctx,
-            viewport: baseViewport,
-            transform: [dpr, 0, 0, dpr, 0, 0],
-            background: 'rgb(255,255,255)',
-          });
-          renderTasks.add(renderTask);
-          try {
-            await renderTask.promise;
-          } catch (renderError) {
-            if (isRenderingCancelled(renderError) || renderGenRef.current !== token) return 0;
-            throw renderError;
-          } finally {
-            renderTasks.delete(renderTask);
           }
-
-          if (renderGenRef.current !== token) return 0; // aborted during render
+          if (match) {
+            drawHighlight(pages, match);
+            onSegmentClick(match);
+          }
+        });
+        pages.set(page.pageNumber, { element, overlay, width, height });
+        fragment.appendChild(element);
+      }
+      pageViewsRef.current = pages;
+      container.appendChild(fragment);
+      return () => {
+        for (const { element, canvas } of pages.values()) {
+          if (canvas) releaseCanvas(canvas);
+          element.remove();
         }
+        pages.clear();
+        zoomAnchorRef.current = null;
+      };
+    }, [documentPages, loading, error, onSegmentClick]);
 
-        return prevScrollRatio;
+    useLayoutEffect(() => {
+      const container = containerRef.current;
+      if (!container || loading || error) return;
+      const pages = pageViewsRef.current;
+      const anchor = zoomAnchorRef.current ?? getZoomAnchor(container, pages);
+      zoomAnchorRef.current = null;
+      for (const { element, overlay, width, height } of pages.values()) {
+        const displayWidth = pagePixels(width * scale, dpr) / dpr;
+        const displayHeight = pagePixels(height * scale, dpr) / dpr;
+        element.style.width = `${displayWidth}px`;
+        element.style.height = `${displayHeight}px`;
+        overlay.style.transform = `scale(${displayWidth / width}, ${displayHeight / height})`;
+      }
+
+      if (!applyInitialPosition() && anchor) {
+        const page = pages.get(anchor.page);
+        if (page) {
+          const rect = page.element.getBoundingClientRect();
+          container.scrollTop += rect.top + rect.height * anchor.y - anchor.clientY;
+          container.scrollLeft += rect.left + rect.width * anchor.x - anchor.clientX;
+        }
+      }
+    }, [scale, dpr, documentPages, loading, error, onSegmentClick, applyInitialPosition]);
+
+    // Render the viewport first and prefetch its neighbors. Keep the old bitmap during zoom.
+    useEffect(() => {
+      const container = containerRef.current;
+      if (!container || loading || error || documentPages.length === 0) return;
+      const pages = pageViewsRef.current;
+      const rasterKey = `${scale}:${dpr}`;
+      let stopped = false;
+      let rendering = false;
+      let notified = false;
+      let order: number[] = [];
+      let active: { page: number; task: pdfjsLib.RenderTask } | undefined;
+      let frame = 0;
+
+      const render = async () => {
+        rendering = true;
+        try {
+          while (!stopped) {
+            const pageNumber = order.find((number) => pages.get(number)?.rasterKey !== rasterKey);
+            if (pageNumber === undefined) return;
+            const view = pages.get(pageNumber);
+            if (!view) return;
+            const viewport = documentPages[pageNumber - 1].getViewport({ scale });
+            const output = rasterSize(viewport.width, viewport.height, dpr);
+            const canvas = document.createElement("canvas");
+            canvas.width = output.width;
+            canvas.height = output.height;
+            const context = canvas.getContext("2d", { alpha: false });
+            if (!context) throw new Error("无法创建 PDF 画布");
+            const task = documentPages[pageNumber - 1].render({
+              canvasContext: context,
+              viewport,
+              transform: [output.width / viewport.width, 0, 0, output.height / viewport.height, 0, 0],
+              background: "rgb(255,255,255)",
+            });
+            active = { page: pageNumber, task };
+            try {
+              await task.promise;
+            } catch (reason) {
+              releaseCanvas(canvas);
+              if (isRenderingCancelled(reason)) continue;
+              throw reason;
+            } finally {
+              active = undefined;
+            }
+            if (stopped || !order.includes(pageNumber)) {
+              releaseCanvas(canvas);
+              continue;
+            }
+            const previous = view.canvas;
+            view.element.prepend(canvas);
+            if (previous) releaseCanvas(previous);
+            view.canvas = canvas;
+            view.rasterKey = rasterKey;
+            trimPageCanvases(pages, order);
+            if (!notified && pageNumber === order[0]) {
+              notified = true;
+              onReady?.();
+            }
+          }
+        } catch (reason) {
+          if (!stopped) setError(`无法渲染 PDF: ${reason}`);
+        } finally {
+          rendering = false;
+        }
       };
 
-      void renderAllPages().then((savedRatio) => {
-        if (renderGenRef.current !== token) return; // stale render, discard
-        setPagesReady((c) => c + 1);
-        // Sync scroll to initial page — zero flicker
-        applyInitialPosition();
-        // Restore proportional scroll position after zoom-driven re-render
-        if (containerRef.current && savedRatio > 0) {
-          requestAnimationFrame(() => {
-            const c = containerRef.current;
-            if (c && c.scrollHeight > c.clientHeight) {
-              c.scrollTop = savedRatio * (c.scrollHeight - c.clientHeight);
-            }
-          });
-        }
-        onReady?.();
-      }).catch((renderError) => {
-        if (renderGenRef.current !== token || isRenderingCancelled(renderError)) return;
-        setError(`无法渲染 PDF: ${renderError}`);
-      });
+      const refresh = () => {
+        frame = 0;
+        order = getRenderOrder(container, pages);
+        if (active && !order.includes(active.page)) active.task.cancel();
+        trimPageCanvases(pages, order);
+        if (!rendering) void render();
+      };
+      const schedule = () => {
+        if (frame === 0) frame = requestAnimationFrame(refresh);
+      };
+      const resize = new ResizeObserver(schedule);
+      resize.observe(container);
+      container.addEventListener("scroll", schedule, { passive: true });
+      refresh();
 
       return () => {
-        renderGenRef.current += 1;
-        renderTasks.forEach((task) => task.cancel());
-        renderTasks.clear();
+        stopped = true;
+        resize.disconnect();
+        container.removeEventListener("scroll", schedule);
+        if (frame) cancelAnimationFrame(frame);
+        active?.task.cancel();
       };
-    }, [loading, scale, dpr, applyInitialPosition, onReady, onSegmentClick]);
+    }, [documentPages, loading, error, scale, dpr, onReady, onSegmentClick]);
 
-    // Draw bbox overlay using DOM divs (percentage-based positioning)
     useEffect(() => {
-      const currentSegments = segmentsRef.current;
-      const visible = showBboxesRef.current;
-
-      bboxContainersRef.current.forEach((container, pageNum) => {
-        container.innerHTML = "";
-
-        if (!visible) return;
-        if (!currentSegments || currentSegments.length === 0) return;
-
-        const s = scaleRef.current;
-        const pageSegments = currentSegments.filter((s) => s.page_no === pageNum);
-
-        for (const seg of pageSegments) {
-          const colors = BBOX_COLORS[seg.type] || BBOX_COLORS.text;
-
-          const div = document.createElement("div");
-          div.className = "pdf-bbox-el";
-          div.style.cssText = [
-            `position: absolute`,
-            `left: ${seg.bbox_x0 * s}px`,
-            `top: ${seg.bbox_y0 * s}px`,
-            `width: ${(seg.bbox_x1 - seg.bbox_x0) * s}px`,
-            `height: ${(seg.bbox_y1 - seg.bbox_y0) * s}px`,
-            `background: ${colors.fill}`,
-            `border: 1px solid ${colors.stroke}`,
-            `pointer-events: none`,
-            `box-sizing: border-box`,
-          ].join("; ");
-          container.appendChild(div);
+      const boxesByPage = new Map<number, PaperSegment[]>();
+      if (showBboxes) {
+        for (const segment of segments ?? []) {
+          const boxes = boxesByPage.get(segment.page_no) ?? [];
+          boxes.push(segment);
+          boxesByPage.set(segment.page_no, boxes);
         }
-      });
-    }, [segments, loading, showBboxes, pagesReady]);
+      }
+      for (const [page, { overlay }] of pageViewsRef.current) {
+        overlay.querySelectorAll(".pdf-bbox-el").forEach((box) => box.remove());
+        const boxes = document.createDocumentFragment();
+        for (const segment of boxesByPage.get(page) ?? []) {
+          const colors = BBOX_COLORS[segment.type] ?? BBOX_COLORS.text;
+          const box = document.createElement("div");
+          box.className = "pdf-bbox-el";
+          box.style.left = `${segment.bbox_x0}px`;
+          box.style.top = `${segment.bbox_y0}px`;
+          box.style.width = `${segment.bbox_x1 - segment.bbox_x0}px`;
+          box.style.height = `${segment.bbox_y1 - segment.bbox_y0}px`;
+          box.style.background = colors.fill;
+          box.style.border = `1px solid ${colors.stroke}`;
+          boxes.appendChild(box);
+        }
+        overlay.prepend(boxes);
+      }
+    }, [segments, documentPages, loading, error, showBboxes, onSegmentClick]);
 
     // Intersection observer for page tracking
     useEffect(() => {
-      if (!containerRef.current || totalPages === 0 || pagesReady === 0) return;
-      observerRef.current?.disconnect();
+      if (!containerRef.current || loading || error || totalPages === 0) return;
       const visiblePageRatios = visiblePageRatiosRef.current;
       visiblePageRatios.clear();
 
@@ -473,58 +534,53 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(
         },
       );
 
-      pageRefsRef.current.forEach((div) => observer.observe(div));
-      observerRef.current = observer;
+      pageViewsRef.current.forEach(({ element }) => observer.observe(element));
       return () => {
         observer.disconnect();
         visiblePageRatios.clear();
       };
-    }, [totalPages, pagesReady, onPageChange]);
+    }, [totalPages, documentPages, loading, error, onPageChange, onSegmentClick]);
 
-    const scrollToSegment = useCallback(
-      (segment: PaperSegment) => {
-        // Remove old highlight divs from all pages
-        bboxContainersRef.current.forEach((container) => {
-          container.querySelectorAll(".pdf-highlight-el").forEach((el) => el.remove());
-        });
+    const scrollToSegment = useCallback((segment: PaperSegment) => {
+      const pages = pageViewsRef.current;
+      drawHighlight(pages, segment);
+      pages.get(segment.page_no)?.element.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, []);
 
-        const container = bboxContainersRef.current.get(segment.page_no);
-        const pageDiv = pageRefsRef.current.get(segment.page_no);
-        if (!container || !pageDiv) return;
+    const changeZoom = useCallback((step: number, point?: { x: number; y: number }) => {
+      const current = scaleRef.current;
+      const next = clampScale(current + step);
+      if (next === current) return;
+      const container = containerRef.current;
+      if (container) {
+        zoomAnchorRef.current ??= getZoomAnchor(container, pageViewsRef.current, point);
+      }
+      setScale(next);
+    }, []);
+    const zoomIn = useCallback(() => changeZoom(SCALE_STEP), [changeZoom]);
+    const zoomOut = useCallback(() => changeZoom(-SCALE_STEP), [changeZoom]);
 
-        const s = scaleRef.current;
-        const x = segment.bbox_x0 * s;
-        const y = segment.bbox_y0 * s;
-        const w = (segment.bbox_x1 - segment.bbox_x0) * s;
-        const h = (segment.bbox_y1 - segment.bbox_y0) * s;
-
-        const hl = document.createElement("div");
-        hl.className = "pdf-highlight-el";
-        hl.style.cssText = [
-          `position: absolute`,
-          `left: ${x}px`,
-          `top: ${y}px`,
-          `width: ${w}px`,
-          `height: ${h}px`,
-          `background: rgba(255, 180, 50, 0.35)`,
-          `border: 1.5px solid rgba(255, 150, 30, 0.6)`,
-          `pointer-events: none`,
-        ].join("; ");
-        container.appendChild(hl);
-
-        pageDiv.scrollIntoView({ behavior: "smooth", block: "center" });
-      },
-      [],
-    );
-
-    const zoomIn = useCallback(() => setScale((s) => Math.min(MAX_SCALE, s + SCALE_STEP)), []);
-    const zoomOut = useCallback(() => setScale((s) => Math.max(MIN_SCALE, s - SCALE_STEP)), []);
+    useEffect(() => {
+      const container = containerRef.current;
+      if (!container || loading || error) return;
+      const onWheel = (event: WheelEvent) => {
+        if (!event.ctrlKey) return;
+        event.preventDefault();
+        const now = performance.now();
+        if (event.deltaY === 0 || now - lastWheelRef.current < 160) return;
+        lastWheelRef.current = now;
+        changeZoom(event.deltaY < 0 ? SCALE_STEP : -SCALE_STEP, { x: event.clientX, y: event.clientY });
+      };
+      container.addEventListener("wheel", onWheel, { passive: false });
+      return () => container.removeEventListener("wheel", onWheel);
+    }, [changeZoom, loading, error]);
 
     const goToPage = useCallback((page: number) => {
       const clamped = Math.max(1, Math.min(page, totalPages));
-      const pageDiv = pageRefsRef.current.get(clamped);
-      if (pageDiv && containerRef.current) {
-        containerRef.current.scrollTop = pageDiv.offsetTop;
+      const pageDiv = pageViewsRef.current.get(clamped)?.element;
+      const container = containerRef.current;
+      if (pageDiv && container) {
+        container.scrollTop += pageDiv.getBoundingClientRect().top - container.getBoundingClientRect().top;
       }
       setCurrentPage(clamped);
       setPageInput(String(clamped));
@@ -555,22 +611,10 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(
       getCurrentScale: () => scale,
       getReadingPosition: () => {
         const container = containerRef.current;
-        if (!container || pageRefsRef.current.size === 0) {
-          return { page: currentPage, offsetRatio: 0 };
-        }
-        let anchorPage = 1;
-        let anchorElement: HTMLDivElement | undefined;
-        pageRefsRef.current.forEach((element, page) => {
-          if (element.offsetTop <= container.scrollTop + 1 && page >= anchorPage) {
-            anchorPage = page;
-            anchorElement = element;
-          }
-        });
-        anchorElement ??= pageRefsRef.current.get(anchorPage);
-        const offsetRatio = anchorElement
-          ? Math.min(1, Math.max(0, (container.scrollTop - anchorElement.offsetTop) / Math.max(1, anchorElement.offsetHeight)))
-          : 0;
-        return { page: anchorPage, offsetRatio };
+        if (!container) return { page: currentPage, offsetRatio: 0 };
+        const bounds = container.getBoundingClientRect();
+        const anchor = getZoomAnchor(container, pageViewsRef.current, { x: bounds.left, y: bounds.top });
+        return anchor ? { page: anchor.page, offsetRatio: anchor.y } : { page: currentPage, offsetRatio: 0 };
       },
       goToPage,
     }));
@@ -654,15 +698,6 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(
           className="pdf-pages-container"
           ref={containerRef}
           onScroll={onPositionChange}
-          onWheel={(e) => {
-            if (!e.ctrlKey) return;
-            e.preventDefault();
-            // Throttle: max one zoom step per 200ms
-            if (Date.now() - lastWheelRef.current < 200) return;
-            lastWheelRef.current = Date.now();
-            if (e.deltaY < 0) zoomIn();
-            else zoomOut();
-          }}
         />
       </div>
     );

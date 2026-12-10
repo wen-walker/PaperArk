@@ -1,4 +1,5 @@
 import type { Collection } from "../../types";
+import { version } from "../../../src-tauri/tauri.conf.json";
 
 interface Props {
   paperCount: number;
@@ -72,7 +73,7 @@ export function StatusBar({
     <div className="status-bar">
       <span className="status-item">{leftIcon} {leftText}</span>
       <span className="status-item">📁 {colLabel}</span>
-      <span className="status-item status-right">PaperArk v1.9.9</span>
+      <span className="status-item status-right">PaperArk v{version}</span>
     </div>
   );
 }

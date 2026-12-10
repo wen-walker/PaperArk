@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import type { PaperSegment, VocabWord } from "../../types";
 import * as db from "../../services/db";
+import { ClearableSearchInput } from "../common/ClearableSearchInput";
 
 interface Props {
   paperId: number;
@@ -65,11 +66,10 @@ export function VocabPanel({ paperId, visible, onClose, onSegmentClick }: Props)
         <button className="btn-icon" onClick={onClose}>✕</button>
       </div>
       <div className="vocab-float-search">
-        <input
-          type="text"
+        <ClearableSearchInput
           placeholder="搜索单词…"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={setSearch}
         />
       </div>
       <div className="vocab-float-list">

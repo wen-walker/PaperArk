@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { Paper, Collection, PaperFilters, PaperViewMode, VocabWord } from "../../types";
 import * as db from "../../services/db";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ImportDialog } from "../dialogs/ImportDialog";
+import { ClearableSearchInput } from "../common/ClearableSearchInput";
 import { PanelRightIcon } from "../common/PanelRightIcon";
 import { PaperFilterPopover } from "../common/PaperFilterPopover";
 import { PaperSortPopover } from "../common/PaperSortPopover";
@@ -167,7 +168,7 @@ function CategoryTreePanel({ action, paper, collections, currentCollectionId, x,
         {action === "move" && <small>从当前分类移出</small>}
       </div>
       {collections.length > 12 && (
-        <input autoFocus className="category-tree-search" placeholder="搜索分类…" value={query} onChange={(event) => setQuery(event.target.value)} />
+        <ClearableSearchInput autoFocus className="category-tree-search" placeholder="搜索分类…" value={query} onChange={setQuery} />
       )}
       <div className="category-tree-scroll">
         {collections.length > 0 ? renderTree(collections) : <div className="category-tree-empty">暂无分类</div>}
@@ -220,6 +221,7 @@ export function MiddlePanel({
   viewMode,
   onViewModeChange,
 }: Props) {
+  const vocabSearchId = useId();
   const [paperMenu, setPaperMenu] = useState<PaperContextMenu | null>(null);
   const [categoryAction, setCategoryAction] = useState<CategoryAction | null>(null);
   const [categoryError, setCategoryError] = useState("");
@@ -471,15 +473,17 @@ export function MiddlePanel({
 
               <div className="vocab-toolbar-spacer" />
 
-              <label className="vocab-search">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
-                <input
-                  type="text"
+              <div className="vocab-search">
+                <label htmlFor={vocabSearchId} aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
+                </label>
+                <ClearableSearchInput
+                  id={vocabSearchId}
                   placeholder="搜索单词、释义…"
                   value={vocabSearch ?? ""}
-                  onChange={(e) => onVocabSearchChange?.(e.target.value)}
+                  onChange={(value) => onVocabSearchChange?.(value)}
                 />
-              </label>
+              </div>
 
               <div className="vocab-toolbar-menu-wrap">
                 <button
@@ -667,12 +671,11 @@ export function MiddlePanel({
         )}
         <div className="search-input-wrapper">
           <span className="search-input-icon">🔍</span>
-          <input
-            type="text"
+          <ClearableSearchInput
             className="search-input"
             placeholder="搜索标题、出版物…"
             value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
+            onChange={onSearchChange}
           />
         </div>
         {recentMode ? <span className="toolbar-mode-label">最近阅读</span> : !trashMode && (

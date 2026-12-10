@@ -1,7 +1,8 @@
 import { useState, useRef, useCallback, useEffect } from "react";
-import { listen } from "@tauri-apps/api/event";
-import type { Paper, PaperSegment, ExtractionStatus } from "../../types";
+import type { Paper, PaperSegment } from "../../types";
 import * as db from "../../services/db";
+import { usePaperExtraction } from "../../hooks/usePaperExtraction";
+import { ClearableSearchInput } from "../common/ClearableSearchInput";
 import { PdfViewer, type PdfViewerHandle } from "./PdfViewer";
 import { SegmentPanel, type ReaderColors } from "./SegmentPanel";
 import { VocabPanel } from "./VocabPanel";
@@ -73,9 +74,9 @@ function loadTypography(): ReaderTypography {
 
 export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Props) {
   const [activeSegmentId, setActiveSegmentId] = useState<number | null>(null);
-  const [extractionStatus, setExtractionStatus] = useState<ExtractionStatus>(paper.extraction_status);
+  const extraction = usePaperExtraction(paper.id, paper.extraction_status, onStatusChange);
+  const extractionStatus = extraction.status;
   const [segments, setSegments] = useState<PaperSegment[]>([]);
-  const [extracting, setExtracting] = useState(false);
   const [showPdf, setShowPdf] = useState(true);
   const [showText, setShowText] = useState(true);
   const [layoutSwapped, setLayoutSwapped] = useState(false);
@@ -88,11 +89,9 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
   const segmentsRef = useRef<PaperSegment[]>([]);
   const [showVocabPanel, setShowVocabPanel] = useState(false);
   const [showNotePanel, setShowNotePanel] = useState(false);
-  const [extractProgress, setExtractProgress] = useState<{ percent: number; message: string } | null>(null);
   const [recentPapers, setRecentPapers] = useState<Paper[]>([]);
   const [showRecent, setShowRecent] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
-  const [showProgress, setShowProgress] = useState(false);
   const [initialTextScrollRatio, setInitialTextScrollRatio] = useState<number | undefined>(undefined);
   const [initialTextAnchorSegmentId, setInitialTextAnchorSegmentId] = useState<number | null | undefined>(undefined);
   const [initialTextAnchorOffsetRatio, setInitialTextAnchorOffsetRatio] = useState(0);
@@ -116,21 +115,13 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
   const searchInputRef = useRef<HTMLInputElement>(null);
   const isSearching = showSearch && searchQuery.trim().length > 0;
 
-  // Reset state + load segments when paper changes
+  // Reset reader data when the paper changes.
   useEffect(() => {
-    const s = paper.extraction_status;
-    setExtractionStatus(s);
     setSegments([]);
     setActiveSegmentId(null);
-    setExtracting(false);
-    setShowProgress(false);
-    setExtractProgress(null);
+    setShowConfirm(false);
     setTranslations({});
     segmentsRef.current = [];
-    // Immediately load segments if already extracted
-    if (s === "done") {
-      db.listSegments(paper.id).then((segs) => { setSegments(segs); segmentsRef.current = segs; }).catch(() => {});
-    }
   }, [paper.id]);
 
   // Load recent papers for dropdown
@@ -144,30 +135,16 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
     return () => { clearTimeout(timer); document.removeEventListener("click", h); };
   }, [showRecent]);
 
-  // Listen for extraction progress events
+  // Reload segments once a completed result is available.
   useEffect(() => {
+    if (extractionStatus !== "done") return;
     let cancelled = false;
-    const setup = async () => {
-      const unlisten = await listen<{ percent: number; message: string; stage: string; elapsed_secs: number }>(
-        "extraction-progress", (event) => {
-          if (cancelled) return;
-          setExtractProgress({ percent: event.payload.percent, message: event.payload.message });
-          if (event.payload.stage === "done") {
-            setExtractProgress(null);
-            setShowProgress(false);
-          }
-        });
-      return unlisten;
-    };
-    const p = setup();
-    return () => { cancelled = true; p.then((u) => u()); };
-  }, []);
-
-  // Reload segments when extraction finishes
-  useEffect(() => {
-    if (extractionStatus === "done") {
-      db.listSegments(paper.id).then((s) => { setSegments(s); segmentsRef.current = s; }).catch(() => {});
-    }
+    db.listSegments(paper.id).then((loaded) => {
+      if (cancelled) return;
+      setSegments(loaded);
+      segmentsRef.current = loaded;
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, [extractionStatus, paper.id]);
 
   // Use refs for restore values so they survive across effects
@@ -308,37 +285,6 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
     onClose();
   }, [onClose, saveCurrentReaderState]);
 
-  // Poll extraction
-  useEffect(() => {
-    if (extractionStatus !== "processing") return;
-    const interval = setInterval(async () => {
-      try {
-        const status = await db.getExtractionStatus(paper.id) as ExtractionStatus;
-        if (status === "done" || status === "failed") {
-          clearInterval(interval);
-          setExtractionStatus(status);
-          onStatusChange?.();
-        }
-      } catch { /* ignore */ }
-    }, 3000);
-    return () => clearInterval(interval);
-  }, [extractionStatus, paper.id, onStatusChange]);
-
-  const handleStartExtraction = useCallback(() => {
-    setShowConfirm(true);
-  }, []);
-
-  const handleConfirmExtract = useCallback(async () => {
-    setShowConfirm(false);
-    setShowProgress(true);
-    setExtracting(true);
-    try {
-      await db.startExtraction(paper.id);
-      setExtractionStatus("processing");
-    } catch { /* ignore */ }
-    setExtracting(false);
-  }, [paper.id]);
-
   const handleSegmentClick = useCallback((segment: PaperSegment) => {
     setActiveSegmentId(segment.id);
     requestAnimationFrame(() => { pdfViewerRef.current?.scrollToSegment(segment); });
@@ -350,6 +296,11 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
 
   const handleTextScaleDown = useCallback(() => setTypography((current) => ({ ...current, sourceScale: Math.max(12, current.sourceScale - 1) })), []);
   const handleTextScaleUp = useCallback(() => setTypography((current) => ({ ...current, sourceScale: Math.min(20, current.sourceScale + 1) })), []);
+  const handleZoomText = useCallback((step: number) => setTypography((current) => ({
+    ...current,
+    sourceScale: Math.min(20, Math.max(12, current.sourceScale + step)),
+    translationScale: Math.min(20, Math.max(12, current.translationScale + step)),
+  })), []);
   const handleResetTypography = useCallback(() => {
     setTypography(DEFAULT_TYPOGRAPHY);
   }, []);
@@ -501,35 +452,26 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
         <span className="reader-toolbar-sep" />
         <span className="reader-title" title={paper.title}>{paper.title}</span>
         <span className="reader-toolbar-sep" />
-        {extractionStatus === "pending" && (
-          <button className="btn-text" onClick={handleStartExtraction} disabled={extracting}>🚀 提取全文</button>
-        )}
-        {extractionStatus === "processing" && !showProgress && (
-          <button className="btn-text" onClick={handleStartExtraction} disabled={extracting}>🔄 重新提取</button>
-        )}
-        {extractionStatus === "processing" && showProgress && (
-          <span className="extraction-processing-badge">
-            <span className="loading-spinner-small" /> 解析中...
-          </span>
-        )}
-        {extractionStatus === "failed" && (
-          <button className="btn-text" onClick={handleStartExtraction} disabled={extracting}>🔄 重试提取</button>
-        )}
-        {extractionStatus === "done" && (
-          <button className="btn-text" onClick={handleStartExtraction} disabled={extracting}>🔄 重新提取</button>
+        {extractionStatus === "processing" ? (
+          <button type="button" className="btn-text extraction-processing-badge" onClick={() => extraction.setShowProgress(true)}>
+            <span className="loading-spinner-small" aria-hidden="true" /> 提取进度
+          </button>
+        ) : (
+          <button type="button" className="btn-text" onClick={() => setShowConfirm(true)}>
+            {extractionStatus === "done" ? "🔄 重新提取" : extractionStatus === "failed" ? "🔄 重试提取" : "🚀 提取全文"}
+          </button>
         )}
         <span className="reader-toolbar-sep" />
         <div className="reader-search-anchor">
           <button className="btn-text" onClick={() => toggleSearch()}>🔍 搜索</button>
           {showSearch && (
             <div className="reader-search-popover">
-              <input
-                ref={searchInputRef}
-                type="text"
+              <ClearableSearchInput
+                inputRef={searchInputRef}
                 className="search-popover-input"
                 placeholder="搜索原文/译文"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={setSearchQuery}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
@@ -563,6 +505,7 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
               <button
                 className="btn-icon btn-search-close"
                 onClick={closeSearch}
+                aria-label="关闭搜索"
                 title="关闭搜索 (Esc)"
               >
                 ✕
@@ -577,6 +520,13 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
         <span className="reader-toolbar-sep" />
         <button className="btn-text" onClick={() => setShowNotePanel(!showNotePanel)}>📝 笔记</button>
       </div>
+
+      {extraction.error && !extraction.showProgress && (
+        <div className="extraction-notice" role="status">
+          <span>{extraction.error}</span>
+          <button type="button" className="btn-text" onClick={() => extraction.setError("")}>关闭</button>
+        </div>
+      )}
 
       {/* Dual Pane */}
       <div
@@ -635,6 +585,7 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
               textScale={typography.sourceScale}
               onTextScaleDown={handleTextScaleDown}
               onTextScaleUp={handleTextScaleUp}
+              onZoomText={handleZoomText}
               sourceFont={typography.sourceFont}
               translationFont={typography.translationFont}
               translationScale={typography.translationScale}
@@ -706,24 +657,29 @@ export function ReaderView({ paper, onClose, onStatusChange, onSwitchPaper }: Pr
             </p>
             <div className="modal-actions">
               <button className="btn-secondary" onClick={() => setShowConfirm(false)}>取消</button>
-              <button className="btn-primary" onClick={handleConfirmExtract}>确定</button>
+              <button className="btn-primary" onClick={() => { setShowConfirm(false); void extraction.start(); }}>确定</button>
             </div>
           </div>
         </div>
       )}
 
       {/* ── Progress overlay ── */}
-      {showProgress && extractProgress && (
+      {extraction.showProgress && extractionStatus === "processing" && (
         <div className="modal-overlay">
-          <div className="modal-dialog modal-progress" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-icon">🔍</div>
-            <p className="modal-message">{extractProgress.message}</p>
-            <div className="extract-progress-bar modal-bar">
-              <div className="extract-progress-fill" style={{ width: `${extractProgress.percent}%` }} />
-            </div>
-            {extractProgress.percent >= 100 && (
-              <button className="btn-primary btn-small" onClick={() => setShowProgress(false)} style={{ marginTop: 12 }}>完成</button>
+          <div className="modal-dialog modal-progress" role="dialog" aria-modal="true" aria-label="全文提取进度">
+            <p className="modal-message" role="status">
+              {extraction.cancelling ? "正在停止本地提取…" : extraction.progress?.message ?? "正在等待提取进度…"}
+            </p>
+            {extraction.progress && (
+              <div className="extract-progress-bar" role="progressbar" aria-label="全文提取" aria-valuenow={extraction.progress.percent}>
+                <div className="extract-progress-fill" style={{ width: `${extraction.progress.percent}%` }} />
+              </div>
             )}
+            {extraction.error && <p className="modal-message" role="status">{extraction.error}</p>}
+            <div className="modal-actions">
+              <button type="button" className="btn-secondary" onClick={() => extraction.setShowProgress(false)}>后台继续</button>
+              <button type="button" className="btn-secondary" disabled={extraction.cancelling || (extraction.progress?.percent ?? 0) >= 97} onClick={() => void extraction.cancel()}>停止本地提取</button>
+            </div>
           </div>
         </div>
       )}

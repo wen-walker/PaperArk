@@ -54,6 +54,7 @@ pub struct AppState {
     pub settings: std::sync::Mutex<AppSettings>,
     /// Per-paper flags to cancel an in-progress full-paper translation.
     pub paper_translation_cancels: std::sync::Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    pub extraction_jobs: std::sync::Mutex<HashMap<i64, Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -65,6 +66,7 @@ pub fn run() {
         library_root: std::sync::Mutex::new(None),
         settings: std::sync::Mutex::new(settings.clone()),
         paper_translation_cancels: std::sync::Mutex::new(HashMap::new()),
+        extraction_jobs: std::sync::Mutex::new(HashMap::new()),
     };
 
     if !settings.library_root.is_empty() {
@@ -145,6 +147,7 @@ pub fn run() {
             commands::paper_analysis_cmd::remove_paper_model_figure,
             commands::paper_analysis_cmd::get_paper_model_figure_path,
             commands::segment_cmd::start_extraction,
+            commands::segment_cmd::cancel_extraction,
             commands::segment_cmd::list_segments,
             commands::segment_cmd::get_extraction_status,
             commands::segment_cmd::get_paper_markdown,

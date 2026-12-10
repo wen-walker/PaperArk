@@ -205,6 +205,10 @@ pub async fn change_library_root(
     new_root: String,
     delete_old: bool,
 ) -> Result<String, String> {
+    let extraction_jobs = state.extraction_jobs.lock().map_err(|e| e.to_string())?;
+    if !extraction_jobs.is_empty() {
+        return Err("请等全文提取结束或取消提取后再迁移文献库".into());
+    }
     let new_path = PathBuf::from(&new_root);
     let old_root = {
         let lr = state.library_root.lock().map_err(|e| e.to_string())?;

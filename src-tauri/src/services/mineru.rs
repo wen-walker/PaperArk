@@ -1,11 +1,13 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::io::Read;
 use std::time::{Duration, Instant};
-use tauri::Emitter;
 
 const MINERU_API_BASE: &str = "https://mineru.net/api/v4";
-const POLL_INTERVAL_MS: u64 = 5000;
-const MAX_POLL_ATTEMPTS: u32 = 120; // ~10 min
+const API_TIMEOUT: Duration = Duration::from_secs(20);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(90);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const POLL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_POLL_ERRORS: u32 = 3;
 
 /// Verify network access and authentication without creating an extraction job.
 pub async fn test_connection(api_key: &str) -> Result<String, String> {
@@ -85,9 +87,7 @@ struct FileEntry {
 
 #[derive(Debug, Deserialize)]
 struct ApiResponse<T> {
-    #[allow(dead_code)]
     code: i32,
-    #[allow(dead_code)]
     msg: Option<String>,
     data: Option<T>,
 }
@@ -110,7 +110,6 @@ struct ExtractResultItem {
     #[allow(dead_code)]
     file_name: String,
     state: String,
-    #[allow(dead_code)]
     err_msg: Option<String>,
     full_zip_url: Option<String>,
 }
@@ -664,17 +663,66 @@ fn parse_content_list(raw: &[u8]) -> Result<Vec<ContentItem>, String> {
     Err("content_list.json 格式无法识别：不是数组也不包含已知的包裹键".into())
 }
 
-// ── Progress event ──
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ExtractionProgress {
-    pub stage: String,     // "submitting" | "polling" | "downloading"
-    pub percent: u32,      // 0-100
-    pub message: String,   // Human-readable status
-    pub elapsed_secs: u64, // Seconds since extraction started
+struct RequestError {
+    message: String,
+    retryable: bool,
 }
 
-// ── Client ──
+impl RequestError {
+    fn network(action: &str, error: reqwest::Error) -> Self {
+        Self {
+            retryable: error.is_timeout() || error.is_connect() || error.is_body(),
+            message: if error.is_timeout() {
+                format!("{action}超时，请检查网络后重试")
+            } else {
+                format!("{action}失败: {}", error.without_url())
+            },
+        }
+    }
+
+    fn check_status(action: &str, response: reqwest::Response) -> Result<reqwest::Response, Self> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let hint = match status.as_u16() {
+            401 | 403 => "请检查 API Token 或访问权限",
+            429 => "请求过于频繁或额度不足，请稍后重试",
+            500..=599 => "服务暂时不可用，请稍后重试",
+            _ => "请稍后重试",
+        };
+        Err(Self {
+            message: format!("{action}失败（HTTP {}），{hint}", status.as_u16()),
+            retryable: status.is_server_error() || status.as_u16() == 429,
+        })
+    }
+}
+
+async fn read_api_response<T: serde::de::DeserializeOwned>(
+    action: &str,
+    response: Result<reqwest::Response, reqwest::Error>,
+) -> Result<T, RequestError> {
+    let response = response.map_err(|error| RequestError::network(action, error))?;
+    let response = RequestError::check_status(action, response)?;
+    let body: ApiResponse<T> = response
+        .json()
+        .await
+        .map_err(|error| RequestError::network(action, error))?;
+    if body.code != 0 {
+        return Err(RequestError {
+            message: format!(
+                "{action}失败（MinerU {}）：{}",
+                body.code,
+                body.msg.as_deref().unwrap_or("未提供原因")
+            ),
+            retryable: false,
+        });
+    }
+    body.data.ok_or_else(|| RequestError {
+        message: format!("{action}失败：响应缺少数据"),
+        retryable: false,
+    })
+}
 
 pub struct MinerUClient {
     api_key: String,
@@ -682,221 +730,131 @@ pub struct MinerUClient {
 }
 
 impl MinerUClient {
-    pub fn new(api_key: String) -> Self {
+    pub fn new(api_key: String) -> Result<Self, String> {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .danger_accept_invalid_certs(true) // some CDNs may have SSL issues
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(API_TIMEOUT)
             .build()
-            .expect("Failed to create HTTP client");
-        Self { api_key, client }
+            .map_err(|error| format!("无法初始化 MinerU 网络连接: {error}"))?;
+        Ok(Self { api_key, client })
     }
 
-    fn auth_header(&self) -> String {
-        format!("Bearer {}", self.api_key)
-    }
-
-    /// Step 1: Create batch + get OSS upload URL, then upload the PDF.
-    /// Returns the batch_id.
     async fn submit_and_upload(
         &self,
         pdf_path: &std::path::Path,
-        app: &tauri::AppHandle,
-        start: Instant,
+        progress: &impl Fn(u32, &str),
     ) -> Result<String, String> {
+        let pdf_bytes = tokio::fs::read(pdf_path)
+            .await
+            .map_err(|e| format!("读取 PDF 失败: {e}"))?;
+        if pdf_bytes.is_empty() {
+            return Err("PDF 文件为空，请检查原文件".into());
+        }
         let filename = pdf_path
             .file_name()
-            .and_then(|n| n.to_str())
+            .and_then(|name| name.to_str())
             .unwrap_or("document.pdf");
-
-        // 1a. Create batch to get OSS upload URL
-        let create_url = format!("{}/file-urls/batch", MINERU_API_BASE);
-        let body = FileUrlBatchRequest {
-            files: vec![FileEntry {
-                name: filename.to_string(),
-            }],
-            model_version: "vlm".to_string(),
-        };
-
-        let resp = self
+        let response = self
             .client
-            .post(&create_url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
+            .post(format!("{MINERU_API_BASE}/file-urls/batch"))
+            .bearer_auth(&self.api_key)
+            .json(&FileUrlBatchRequest {
+                files: vec![FileEntry {
+                    name: filename.into(),
+                }],
+                model_version: "vlm".into(),
+            })
             .send()
+            .await;
+        let data: BatchCreateData = read_api_response("提交 MinerU 任务", response)
             .await
-            .map_err(|e| format!("创建批次失败: {}", e))?;
+            .map_err(|error| error.message)?;
+        let upload_url = data.file_urls.first().ok_or("MinerU 未提供 PDF 上传链接")?;
+        progress(5, "正在上传 PDF…");
 
-        let api_resp: ApiResponse<BatchCreateData> = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析批次响应失败: {}", e))?;
-
-        let data = api_resp
-            .data
-            .ok_or_else(|| "批次响应缺少 data".to_string())?;
-        let batch_id = data.batch_id;
-        let upload_url = data
-            .file_urls
-            .into_iter()
-            .next()
-            .ok_or_else(|| "未获取到上传 URL".to_string())?;
-
-        log::info!("Batch {} created, uploading PDF...", batch_id);
-        let _ = app.emit(
-            "extraction-progress",
-            ExtractionProgress {
-                stage: "submitting".into(),
-                percent: 5,
-                message: "正在上传 PDF...".into(),
-                elapsed_secs: start.elapsed().as_secs(),
-            },
-        );
-
-        // 1b. Upload PDF to OSS (CRITICAL: no Content-Type header!)
-        let pdf_bytes = std::fs::read(pdf_path).map_err(|e| format!("读取 PDF 失败: {}", e))?;
-
-        let upload_resp = self
+        // The signed upload request must omit Content-Type.
+        let response = self
             .client
-            .put(&upload_url)
+            .put(upload_url)
+            .timeout(TRANSFER_TIMEOUT)
             .body(pdf_bytes)
             .send()
             .await
-            .map_err(|e| format!("上传 PDF 到 OSS 失败: {}", e))?;
-
-        if !upload_resp.status().is_success() {
-            return Err(format!("OSS 上传失败 (HTTP {})", upload_resp.status()));
-        }
-
-        log::info!("PDF uploaded to OSS, batch_id={}", batch_id);
-        let _ = app.emit(
-            "extraction-progress",
-            ExtractionProgress {
-                stage: "submitting".into(),
-                percent: 10,
-                message: "PDF 上传完成，等待解析...".into(),
-                elapsed_secs: start.elapsed().as_secs(),
-            },
-        );
-        Ok(batch_id)
+            .map_err(|error| RequestError::network("上传 PDF", error).message)?;
+        RequestError::check_status("上传 PDF", response).map_err(|error| error.message)?;
+        Ok(data.batch_id)
     }
 
-    /// Step 2: Poll batch results until done.
     async fn poll_batch(
         &self,
         batch_id: &str,
-        app: &tauri::AppHandle,
-        start: Instant,
+        progress: &impl Fn(u32, &str),
     ) -> Result<String, String> {
-        let status_url = format!("{}/extract-results/batch/{}", MINERU_API_BASE, batch_id);
-
-        for attempt in 0..MAX_POLL_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-
-            let elapsed = start.elapsed().as_secs();
-            // Progress: 10% + (attempt / 20) * 80%, max at 90%
-            let poll_pct = 10u32 + ((attempt as u32).min(20) * 80 / 20);
-            let _ = app.emit(
-                "extraction-progress",
-                ExtractionProgress {
-                    stage: "polling".into(),
-                    percent: poll_pct,
-                    message: format!("MinerU 解析中...已等待 {} 秒", elapsed),
-                    elapsed_secs: elapsed,
-                },
-            );
-
-            let resp = self
+        let url = format!("{MINERU_API_BASE}/extract-results/batch/{batch_id}");
+        let start = Instant::now();
+        let mut consecutive_errors = 0;
+        progress(10, "PDF 已上传，正在等待 MinerU 解析…");
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            let response = self
                 .client
-                .get(&status_url)
-                .header("Authorization", self.auth_header())
+                .get(&url)
+                .bearer_auth(&self.api_key)
                 .send()
-                .await
-                .map_err(|e| format!("查询批次状态失败: {}", e))?;
-
-            let api_resp: ApiResponse<BatchResultData> = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析批次状态失败: {}", e))?;
-
-            let data = api_resp
-                .data
-                .ok_or_else(|| "批次状态响应缺少 data".to_string())?;
-
-            if data.extract_result.is_empty() {
-                log::debug!("Batch {} poll {}: no results yet", batch_id, attempt + 1);
-                continue;
-            }
-
-            let item = &data.extract_result[0];
-            match item.state.as_str() {
-                "done" => {
-                    let zip_url = item
-                        .full_zip_url
-                        .as_ref()
-                        .ok_or_else(|| "任务完成但缺少下载链接".to_string())?;
-                    log::info!(
-                        "Batch {} done after {} polls, zip_url={}",
-                        batch_id,
-                        attempt + 1,
-                        zip_url
-                    );
-                    return Ok(zip_url.clone());
+                .await;
+            let data: BatchResultData = match read_api_response("查询 MinerU 进度", response).await
+            {
+                Ok(data) => {
+                    consecutive_errors = 0;
+                    data
                 }
-                "failed" => {
-                    let err = item.err_msg.as_deref().unwrap_or("未知错误");
-                    return Err(format!("MinerU 解析失败: {}", err));
-                }
-                _ => {
-                    log::debug!(
-                        "Batch {} poll {}: state={}",
-                        batch_id,
-                        attempt + 1,
-                        item.state
+                Err(error) => {
+                    consecutive_errors += 1;
+                    if !error.retryable || consecutive_errors >= MAX_POLL_ERRORS {
+                        return Err(error.message);
+                    }
+                    progress(
+                        10,
+                        &format!(
+                            "{}，正在重试查询（{consecutive_errors}/{}）…",
+                            error.message,
+                            MAX_POLL_ERRORS - 1
+                        ),
                     );
+                    continue;
+                }
+            };
+
+            if let Some(item) = data.extract_result.first() {
+                match item.state.as_str() {
+                    "done" => {
+                        return item
+                            .full_zip_url
+                            .clone()
+                            .filter(|url| !url.is_empty())
+                            .ok_or_else(|| "MinerU 已完成解析，但未提供结果下载链接".into())
+                    }
+                    "failed" => {
+                        return Err(format!(
+                            "MinerU 解析失败：{}",
+                            item.err_msg.as_deref().unwrap_or("未提供原因")
+                        ))
+                    }
+                    "canceled" | "cancelled" => return Err("MinerU 已取消解析任务".into()),
+                    _ => {}
                 }
             }
+            progress(
+                10,
+                &format!("MinerU 正在解析，已等待 {} 秒…", start.elapsed().as_secs()),
+            );
         }
-
-        Err(format!(
-            "解析超时（{} 次轮询，约 {} 分钟）",
-            MAX_POLL_ATTEMPTS,
-            MAX_POLL_ATTEMPTS as u64 * POLL_INTERVAL_MS / 60000
-        ))
     }
 
-    /// Step 3: Download result zip, save to local disk, then parse.
-    async fn download_and_parse(
-        &self,
-        zip_url: &str,
-        zip_save_path: Option<&std::path::Path>,
-    ) -> Result<ExtractionResult, String> {
-        let bytes = self
-            .client
-            .get(zip_url)
-            .send()
-            .await
-            .map_err(|e| format!("下载结果 zip 失败: {}", e))?
-            .bytes()
-            .await
-            .map_err(|e| format!("读取结果 zip 失败: {}", e))?;
-
-        // Save the original ZIP to the library for backup / re-extraction
-        if let Some(path) = zip_save_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            if let Err(e) = std::fs::write(path, &bytes) {
-                log::warn!("保存原始 ZIP 失败 ({}): {}", path.display(), e);
-            } else {
-                log::info!("原始 ZIP 已保存至 {}", path.display());
-            }
-        }
-
+    fn parse_zip(bytes: &[u8]) -> Result<ExtractionResult, String> {
         let cursor = std::io::Cursor::new(bytes);
-        let mut archive =
-            zip::ZipArchive::new(cursor).map_err(|e| format!("解压 zip 失败: {}", e))?;
-
+        let mut archive = zip::ZipArchive::new(cursor)
+            .map_err(|error| format!("无法打开 MinerU 结果 ZIP: {error}"))?;
         let mut markdown = String::new();
         let mut layout_raw: Option<Vec<u8>> = None;
         let mut content_list_raw: Option<Vec<u8>> = None;
@@ -965,36 +923,23 @@ impl MinerUClient {
             }
         }
 
-        // Parse structured data: prefer layout.json (has page_size + bbox in same space)
-        let items = if let Some(ref raw) = layout_raw {
-            match parse_layout_json(&raw) {
-                Ok(parsed) => {
-                    log::info!("成功解析 layout.json: {} 个结构化段落", parsed.len());
-                    parsed
-                }
-                Err(e) => {
-                    log::warn!("layout.json 解析失败: {}", e);
-                    vec![]
-                }
+        // Prefer layout coordinates, with content_list as a fallback if needed.
+        let mut items = layout_raw
+            .as_deref()
+            .map(parse_layout_json)
+            .transpose()
+            .unwrap_or_else(|error| {
+                log::warn!("layout.json 解析失败: {error}");
+                None
+            })
+            .unwrap_or_default();
+        if items.is_empty() {
+            if let Some(raw) = content_list_raw {
+                items = parse_content_list(&raw)?;
             }
-        } else if let Some(raw) = content_list_raw {
-            match parse_content_list(&raw) {
-                Ok(parsed) => {
-                    log::info!("成功解析 content_list.json: {} 个结构化段落", parsed.len());
-                    parsed
-                }
-                Err(e) => {
-                    log::warn!("content_list.json 解析失败（将仅使用 Markdown）: {}", e);
-                    vec![]
-                }
-            }
-        } else {
-            log::warn!("zip 中未找到结构化数据，将仅使用 Markdown");
-            vec![]
-        };
-
-        if markdown.is_empty() && items.is_empty() {
-            return Err("zip 中未找到任何可提取的内容".into());
+        }
+        if items.is_empty() {
+            return Err("MinerU 结果中没有可显示的结构化正文，请重试或检查 PDF 内容".into());
         }
 
         log::info!(
@@ -1012,52 +957,45 @@ impl MinerUClient {
         })
     }
 
-    /// Full extraction flow: submit + upload → poll → download zip → parse.
-    /// If `zip_save_path` is provided, the raw ZIP is saved locally before extraction.
-    /// Emits `extraction-progress` events via the Tauri `app` handle.
     pub async fn extract_pdf(
         &self,
         pdf_path: &std::path::Path,
-        zip_save_path: Option<&std::path::Path>,
-        app: &tauri::AppHandle,
-    ) -> Result<ExtractionResult, String> {
-        let start = Instant::now();
+        progress: &impl Fn(u32, &str),
+    ) -> Result<(Vec<u8>, ExtractionResult), String> {
+        progress(0, "正在读取并提交 PDF…");
+        let batch_id = tokio::time::timeout(
+            API_TIMEOUT + TRANSFER_TIMEOUT,
+            self.submit_and_upload(pdf_path, progress),
+        )
+        .await
+        .map_err(|_| "提交或上传 PDF 超时，请检查网络与本地文件后重试")??;
+        let zip_url = tokio::time::timeout(POLL_TIMEOUT, self.poll_batch(&batch_id, progress))
+            .await
+            .map_err(|_| "等待 MinerU 解析已超过 10 分钟，请稍后重试")??;
 
-        let _ = app.emit(
-            "extraction-progress",
-            ExtractionProgress {
-                stage: "submitting".into(),
-                percent: 0,
-                message: "正在提交 PDF...".into(),
-                elapsed_secs: 0,
-            },
-        );
+        progress(85, "正在下载提取结果…");
+        let response = self
+            .client
+            .get(zip_url)
+            .timeout(TRANSFER_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| RequestError::network("下载提取结果", error).message)?;
+        let bytes = RequestError::check_status("下载提取结果", response)
+            .map_err(|error| error.message)?
+            .bytes()
+            .await
+            .map_err(|error| RequestError::network("读取提取结果", error).message)?
+            .to_vec();
 
-        let batch_id = self.submit_and_upload(pdf_path, app, start).await?;
-        let zip_url = self.poll_batch(&batch_id, app, start).await?;
-
-        let _ = app.emit(
-            "extraction-progress",
-            ExtractionProgress {
-                stage: "downloading".into(),
-                percent: 90,
-                message: "正在下载并解析结果...".into(),
-                elapsed_secs: start.elapsed().as_secs(),
-            },
-        );
-
-        let result = self.download_and_parse(&zip_url, zip_save_path).await?;
-
-        let _ = app.emit(
-            "extraction-progress",
-            ExtractionProgress {
-                stage: "done".into(),
-                percent: 100,
-                message: "提取完成".into(),
-                elapsed_secs: start.elapsed().as_secs(),
-            },
-        );
-
-        Ok(result)
+        progress(92, "正在解压并解析提取结果…");
+        let parse = tokio::task::spawn_blocking(move || {
+            let result = Self::parse_zip(&bytes)?;
+            Ok((bytes, result))
+        });
+        tokio::time::timeout(Duration::from_secs(60), parse)
+            .await
+            .map_err(|_| "本地解压解析超时，请重试或检查 PDF 大小")?
+            .map_err(|error| format!("本地解析任务异常: {error}"))?
     }
 }

@@ -384,6 +384,13 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
         Err(e) => return Err(e),
     }
 
+    // Older results are stored directly in the paper folder.
+    match conn.execute_batch("ALTER TABLE papers ADD COLUMN extraction_dir TEXT;") {
+        Ok(_) => {}
+        Err(e) if e.to_string().contains("duplicate column") => {}
+        Err(e) => return Err(e),
+    }
+
     // Migration: add content column for structured segment rendering
     match conn.execute_batch("ALTER TABLE paper_segments ADD COLUMN content TEXT;") {
         Ok(_) => println!("[PaperArk] Migration: added content column to paper_segments"),

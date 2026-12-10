@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import type { Collection, ZoteroItem, ZoteroCollection, ImportProgressEvent } from "../../types";
 import * as db from "../../services/db";
+import { ClearableSearchInput } from "../common/ClearableSearchInput";
 
 interface Props {
   collections: Collection[];
@@ -219,7 +220,7 @@ export function ImportDialog({ collections, selectedCollectionId, onClose, onImp
                     <div className="import-zotero-list">
                       <div className="import-zotero-search">
                         <span className="import-zotero-search-icon">🔍</span>
-                        <input type="text" placeholder="搜索标题、作者…" value={zoteroSearch} onChange={(e) => setZoteroSearch(e.target.value)} />
+                        <ClearableSearchInput placeholder="搜索标题、作者…" value={zoteroSearch} onChange={setZoteroSearch} />
                       </div>
                       <div className="import-zotero-items">
                         {zoteroItems.length === 0 && <div className="paper-empty"><p>📭 此分类下无文献</p></div>}

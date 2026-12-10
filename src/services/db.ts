@@ -239,6 +239,10 @@ export async function startExtraction(paperId: number): Promise<void> {
   return invoke("start_extraction", { paperId });
 }
 
+export async function cancelExtraction(paperId: number): Promise<void> {
+  return invoke("cancel_extraction", { paperId });
+}
+
 export async function listSegments(paperId: number): Promise<PaperSegment[]> {
   return invoke("list_segments", { paperId });
 }
